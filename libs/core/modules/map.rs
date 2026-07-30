@@ -34,6 +34,7 @@ use super::IntoModuleName;
 use super::LazyEsmModuleLoader;
 use super::ModuleConcreteError;
 use super::RequestedModuleType;
+use super::SourceMapUrlInCode;
 use super::loaders::ModuleLoadOptions;
 use super::module_map_data::ModuleMapData;
 use super::module_map_data::ModuleMapSnapshotData;
@@ -964,7 +965,7 @@ impl ModuleMap {
     source: ModuleCodeString,
     is_dynamic_import: bool,
     mut code_cache_info: Option<CodeCacheInfo>,
-    source_map_url: Option<String>,
+    source_map_url: Option<SourceMapUrlInCode>,
   ) -> Result<NewModuleResult, ModuleError> {
     if main {
       let data = self.data.borrow();
@@ -984,20 +985,32 @@ impl ModuleMap {
         .then(|| LoadingInternalModulesGuard::new(self));
 
     let name_str = name.v8_string(scope).unwrap();
-    let source_str = source.v8_string(scope).unwrap();
+    // A source map URL from the loader is read straight out of the code, and is
+    // handed to V8 and nothing else: the loader knows where the map is, so
+    // keeping a second copy of it here would only cost memory (~3 MB on a 1 MB
+    // TypeScript project). Sources that carry a `//# sourceMappingURL=` comment
+    // instead are still picked up after compiling, below.
+    let loader_provided_source_map_url = source_map_url.is_some();
+    let source_str = match &source_map_url {
+      Some(location) => v8::String::new_from_utf8(
+        scope,
+        &source.as_bytes()[..location.code_end],
+        v8::NewStringType::Normal,
+      )
+      .unwrap(),
+      None => source.v8_string(scope).unwrap(),
+    };
+    let source_map_url_v8 = source_map_url.and_then(|location| {
+      v8::String::new_from_utf8(
+        scope,
+        &source.as_bytes()[location.url],
+        v8::NewStringType::Normal,
+      )
+    });
     let host_defined_options = self
       .loader
       .borrow()
       .get_host_defined_options(scope, name.as_str());
-    // A source map URL from the loader is handed to V8 and nothing else: the
-    // loader knows where the map is, so keeping a second copy of it here would
-    // only cost memory (~3 MB on a 1 MB TypeScript project). Sources that carry
-    // a `//# sourceMappingURL=` comment instead are still picked up after
-    // compiling, below.
-    let loader_provided_source_map_url = source_map_url.is_some();
-    let source_map_url_v8 = source_map_url
-      .as_deref()
-      .and_then(|url| v8::String::new(scope, url));
     let origin = script_origin_with_source_map_url(
       scope,
       name_str,

@@ -114,8 +114,8 @@ use crate::type_checker::CheckOptions;
 use crate::type_checker::TypeChecker;
 use crate::util::file_watcher::WatcherCommunicator;
 use crate::util::progress_bar::ProgressBar;
+use crate::util::text_encoding::find_source_map_url;
 use crate::util::text_encoding::source_map_from_code;
-use crate::util::text_encoding::split_source_map_url;
 
 pub type CliEmitter =
   deno_resolver::emit::Emitter<DenoInNpmPackageChecker, CliSys>;
@@ -794,34 +794,38 @@ impl<TGraphContainer: ModuleGraphContainer>
     specifier: &ModuleSpecifier,
     code_source: ModuleCodeStringSource,
   ) -> Result<ModuleSource, ModuleLoaderError> {
-    // V8 is slower when source maps are present in the code, so strip the
-    // inline map and hand its URL to V8 out of band instead (see
-    // `ModuleSource::with_source_map_url`). The map is then reported to
-    // debuggers even when the inspector is activated at runtime rather than
-    // with an `--inspect*` flag, and the code - hence the code cache key
-    // computed below - is the same whether or not this process is inspected.
-    let (code, source_map_url) = if code_source.module_type == ModuleType::Wasm
-    {
-      (code_source.code, None)
-    } else {
-      split_source_map_url(code_source.code)
-    };
-
     // Apply load-time security mitigations for known React Server Components
     // CVEs to JavaScript source. Opt in via `DENO_PATCH_REACT_CVE`. See
     // `deno_resolver::patch_react_cves`.
     let code = if code_source.module_type == ModuleType::JavaScript
       && deno_resolver::is_react_cve_patch_enabled(&self.shared.sys)
     {
-      patch_react_cves_source(specifier, code)
+      patch_react_cves_source(specifier, code_source.code)
     } else {
-      code
+      code_source.code
+    };
+
+    // V8 is slower when source maps are present in the code, so point at the
+    // inline map instead of compiling it: the comment is left out of the source
+    // handed to V8 and the URL inside it becomes the script's source map URL
+    // (see `ModuleSource::with_source_map_url`). The map is then reported to
+    // debuggers even when the inspector is activated at runtime rather than with
+    // an `--inspect*` flag, and the compiled code - hence the code cache key
+    // below - is the same whether or not this process is inspected.
+    let source_map_url = if code_source.module_type == ModuleType::Wasm {
+      None
+    } else {
+      find_source_map_url(code.as_bytes())
     };
 
     let code_cache = if code_source.module_type == ModuleType::JavaScript {
       self.shared.code_cache.as_ref().map(|cache| {
+        let compiled_code = match &source_map_url {
+          Some(location) => &code.as_bytes()[..location.code_end],
+          None => code.as_bytes(),
+        };
         let code_hash = FastInsecureHasher::new_deno_versioned()
-          .write_hashable(&code)
+          .write(compiled_code)
           .finish();
         let data = cache
           .get_sync(specifier, code_cache::CodeCacheType::EsModule, code_hash)

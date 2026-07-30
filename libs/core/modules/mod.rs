@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -459,8 +460,21 @@ pub struct ModuleSource {
   module_url_specified: ModuleName,
   /// If the module was found somewhere other than the specified address, this will be [`Some`].
   module_url_found: Option<ModuleName>,
-  /// Source map URL to pass to V8 out of band, see [`ModuleSource::with_source_map_url`].
-  source_map_url: Option<String>,
+  /// Where the source map comment sits in `code`, see
+  /// [`ModuleSource::with_source_map_url`].
+  source_map_url: Option<SourceMapUrlInCode>,
+}
+
+/// Location of a trailing `//# sourceMappingURL=` comment inside
+/// [`ModuleSource::code`], so that neither the comment nor the URL has to be
+/// copied out of the code before loading. See
+/// [`ModuleSource::with_source_map_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceMapUrlInCode {
+  /// Byte offset the comment starts at; only the bytes before it are compiled.
+  pub code_end: usize,
+  /// Byte range of the URL, i.e. what follows `//# sourceMappingURL=`.
+  pub url: Range<usize>,
 }
 
 impl ModuleSource {
@@ -482,8 +496,10 @@ impl ModuleSource {
     }
   }
 
-  /// Attach the source map URL of a source whose `//# sourceMappingURL=`
-  /// comment was removed before loading.
+  /// Point at the `//# sourceMappingURL=` comment at the end of `code`. The
+  /// comment is excluded from what gets compiled, and the URL it holds is
+  /// handed to V8 as the script's source map URL - both are read straight out
+  /// of `code`, so nothing has to be copied or truncated by the loader.
   ///
   /// V8 takes the URL from the script's origin when the comment is absent, and
   /// reports it the same way in either case - including to the inspector, as
@@ -495,7 +511,10 @@ impl ModuleSource {
   /// The URL is only forwarded to V8; it is neither fetched nor decoded here.
   /// Loaders that also want stack traces mapped should keep serving the map
   /// from [`ModuleLoader::get_source_map`].
-  pub fn with_source_map_url(mut self, source_map_url: String) -> Self {
+  pub fn with_source_map_url(
+    mut self,
+    source_map_url: SourceMapUrlInCode,
+  ) -> Self {
     self.source_map_url = Some(source_map_url);
     self
   }

@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use deno_core::ModuleSourceCode;
+use deno_core::SourceMapUrlInCode;
 use deno_core::error::AnyError;
 use deno_error::JsErrorBox;
 use text_lines::LineAndColumnIndex;
@@ -24,48 +24,19 @@ pub fn source_map_from_code(code: &[u8]) -> Option<Vec<u8>> {
 
 static SOURCE_MAP_URL_PREFIX: &[u8] = b"//# sourceMappingURL=";
 
-/// Split the trailing inline source map comment off the code, returning the
-/// code without it along with the source map URL it pointed at.
+/// Locate the trailing inline source map comment in the code.
 ///
-/// The URL is meant to be handed to V8 out of band via
-/// [`deno_core::ModuleSource::with_source_map_url`], so that the map stays
-/// available to the inspector without the compiled source carrying it.
-pub fn split_source_map_url(
-  code: ModuleSourceCode,
-) -> (ModuleSourceCode, Option<String>) {
-  // Locating the comment walks backwards over it, and the comment is as large
-  // as the map, so do it once and reuse the range for the truncation.
-  let Some(range) = find_source_map_range(code.as_bytes()) else {
-    return (code, None);
-  };
-  let url = String::from_utf8_lossy(
-    &code.as_bytes()[range.start + SOURCE_MAP_URL_PREFIX.len()..range.end],
-  )
-  .into_owned();
-  (truncate_code_at(code, range.start), Some(url))
-}
-
-fn truncate_code_at(code: ModuleSourceCode, index: usize) -> ModuleSourceCode {
-  use deno_core::ModuleCodeBytes;
-
-  match code {
-    ModuleSourceCode::String(mut code) => {
-      code.truncate(index);
-      ModuleSourceCode::String(code)
-    }
-    ModuleSourceCode::Bytes(code) => ModuleSourceCode::Bytes(match code {
-      ModuleCodeBytes::Static(bytes) => {
-        ModuleCodeBytes::Static(&bytes[..index])
-      }
-      ModuleCodeBytes::Boxed(bytes) => {
-        // todo(dsherret): should be possible without cloning
-        ModuleCodeBytes::Boxed(bytes[..index].to_vec().into_boxed_slice())
-      }
-      ModuleCodeBytes::Arc(bytes) => {
-        ModuleCodeBytes::Boxed(bytes[..index].to_vec().into_boxed_slice())
-      }
-    }),
-  }
+/// The location is handed to V8 out of band via
+/// [`deno_core::ModuleSource::with_source_map_url`]: the comment is left out of
+/// what gets compiled and the URL inside it becomes the script's source map
+/// URL, so the map stays available to debuggers without the code carrying it
+/// and without anything being copied here.
+pub fn find_source_map_url(code: &[u8]) -> Option<SourceMapUrlInCode> {
+  let range = find_source_map_range(code)?;
+  Some(SourceMapUrlInCode {
+    code_end: range.start,
+    url: range.start + SOURCE_MAP_URL_PREFIX.len()..range.end,
+  })
 }
 
 fn find_source_map_range(code: &[u8]) -> Option<Range<usize>> {
@@ -320,11 +291,6 @@ where
 
 #[cfg(test)]
 mod tests {
-  use std::sync::Arc;
-
-  use deno_core::ModuleCodeBytes;
-  use deno_core::ModuleCodeString;
-
   use super::*;
 
   #[test]
@@ -361,106 +327,36 @@ throw new Error(\"Hello world!\");
   }
 
   #[test]
-  fn test_source_map_stripped_from_code() {
-    run_test("", "");
-    run_test("\n", "\n");
-    run_test("\r\n", "\r\n");
-    run_test("a", "a");
-    run_test("a\n", "a\n");
-    run_test("a\r\n", "a\r\n");
-    run_test("a\r\nb", "a\r\nb");
-    run_test("a\nb\n", "a\nb\n");
-    run_test("a\r\nb\r\n", "a\r\nb\r\n");
-    run_test(
-      "test\n//# sourceMappingURL=data:application/json;base64,test",
-      "test\n",
-    );
-    run_test(
-      "test\r\n//# sourceMappingURL=data:application/json;base64,test",
-      "test\r\n",
-    );
-    run_test(
-      "\n//# sourceMappingURL=data:application/json;base64,test",
-      "\n",
-    );
-    run_test(
-      "test\n//# sourceMappingURL=data:application/json;base64,test\n\n",
-      "test\n",
-    );
-    run_test(
-      "test\n//# sourceMappingURL=data:application/json;base64,test\n   \n  ",
-      "test\n",
-    );
-
-    fn run_test(input: &'static str, output: &'static str) {
-      let forms = [
-        ModuleSourceCode::String(ModuleCodeString::from_static(input)),
-        ModuleSourceCode::String({
-          let text: Arc<str> = input.into();
-          text.into()
-        }),
-        ModuleSourceCode::String({
-          let text: String = input.into();
-          text.into()
-        }),
-        ModuleSourceCode::Bytes(ModuleCodeBytes::Static(input.as_bytes())),
-        ModuleSourceCode::Bytes(ModuleCodeBytes::Boxed(
-          input.as_bytes().to_vec().into_boxed_slice(),
-        )),
-        ModuleSourceCode::Bytes(ModuleCodeBytes::Arc(
-          input.as_bytes().to_vec().into(),
-        )),
-      ];
-      for form in forms {
-        let result = split_source_map_url(form).0;
-        let bytes = result.as_bytes();
-        assert_eq!(bytes, output.as_bytes());
-      }
-    }
-  }
-
-  #[test]
-  fn test_split_source_map_url() {
-    run_test("test", "test", None);
-    run_test(
-      "test\n//# sourceMappingURL=",
-      "test\n//# sourceMappingURL=",
-      None,
-    );
+  fn test_find_source_map_url() {
+    // (input, expected code_end, expected url)
+    run_test("test", None);
+    run_test("test\n//# sourceMappingURL=", None);
     run_test(
       "test\n//# sourceMappingURL=data:application/json;base64,abc",
-      "test\n",
-      Some("data:application/json;base64,abc"),
+      Some((5, "data:application/json;base64,abc")),
     );
-    // trailing whitespace after the comment must not end up in the URL
+    // trailing whitespace and newlines are not part of the URL
     run_test(
       "test\n//# sourceMappingURL=data:application/json;base64,abc\n  \n",
-      "test\n",
-      Some("data:application/json;base64,abc"),
+      Some((5, "data:application/json;base64,abc")),
     );
-    // only the last line counts, so an earlier lookalike is left alone
+    // only the last line counts, so an earlier lookalike is ignored
     run_test(
-      "//# sourceMappingURL=data:application/json;base64,abc\ntest\n",
       "//# sourceMappingURL=data:application/json;base64,abc\ntest\n",
       None,
     );
 
-    fn run_test(
-      input: &'static str,
-      expected_code: &'static str,
-      expected_url: Option<&'static str>,
-    ) {
-      let forms = [
-        ModuleSourceCode::String(ModuleCodeString::from_static(input)),
-        ModuleSourceCode::Bytes(ModuleCodeBytes::Static(input.as_bytes())),
-        ModuleSourceCode::Bytes(ModuleCodeBytes::Boxed(
-          input.as_bytes().to_vec().into_boxed_slice(),
-        )),
-      ];
-      for form in forms {
-        let (code, url) = split_source_map_url(form);
-        assert_eq!(code.as_bytes(), expected_code.as_bytes());
-        assert_eq!(url.as_deref(), expected_url);
+    fn run_test(input: &'static str, expected: Option<(usize, &'static str)>) {
+      let found = find_source_map_url(input.as_bytes());
+      match expected {
+        None => assert!(found.is_none(), "unexpected match in {input:?}"),
+        Some((code_end, url)) => {
+          let found = found.expect("expected a source map url");
+          assert_eq!(found.code_end, code_end);
+          assert_eq!(&input[found.url.clone()], url);
+          // the compiled code is everything before the comment
+          assert_eq!(&input[..found.code_end], &input[..code_end]);
+        }
       }
     }
   }

@@ -156,6 +156,7 @@ pub use crate::modules::NoopModuleLoader;
 pub use crate::modules::RequestedModuleType;
 pub use crate::modules::ResolutionKind;
 pub use crate::modules::SourceCodeCacheInfo;
+pub use crate::modules::SourceMapUrlInCode;
 pub use crate::modules::StaticModuleLoader;
 pub use crate::modules::ValidateImportAttributesCb;
 pub use crate::modules::wrap_lazy_ext_script;
