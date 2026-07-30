@@ -2377,6 +2377,117 @@ Deno.test("inspector_console_api_late_open", async () => {
   }
 });
 
+Deno.test("inspector_source_map_url_late_open", async () => {
+  // Regression test: a TypeScript module's source map has to reach the
+  // inspector whether the inspector was started by an --inspect* flag or
+  // activated at runtime via node:inspector open(). The inline map is stripped
+  // from the code before compiling (V8 is slower with it inline) and its URL is
+  // handed to V8 through the script origin instead; previously the map only
+  // survived when a flag was passed at startup, so debuggers attaching to a
+  // late-opened inspector saw the transpiled JavaScript with no way back to the
+  // original source.
+  const preload = `${testdataPath}/console_api_late_open_preload.cjs`;
+  const script = `${testdataPath}/source_map_url_program.ts`;
+
+  async function sourceMapUrlOf(args: string[]): Promise<string> {
+    const child = new Deno.Command(Deno.execPath(), {
+      args,
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const stderrReader = child.stderr.pipeThrough(new TextDecoderStream())
+      .getReader();
+    const stdoutReader = child.stdout.pipeThrough(new TextDecoderStream())
+      .getReader();
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const wsUrl = await extractWsUrl(stderrReader);
+      const socket = new WebSocket(wsUrl);
+      await new Promise<void>((resolve, reject) => {
+        socket.onopen = () => resolve();
+        socket.onerror = (e) => reject(e);
+      });
+
+      const scriptParsed = new Promise<string>((resolve) => {
+        socket.onmessage = (e) => {
+          const message = JSON.parse(e.data);
+          const params = message.params;
+          if (
+            message.method === "Debugger.scriptParsed" &&
+            typeof params?.url === "string" &&
+            params.url.endsWith("source_map_url_program.ts")
+          ) {
+            resolve(params.sourceMapURL ?? "");
+          }
+        };
+      });
+
+      socket.send(JSON.stringify({ id: 1, method: "Debugger.enable" }));
+      // needed for the --inspect-brk run, harmless otherwise
+      socket.send(
+        JSON.stringify({ id: 2, method: "Runtime.runIfWaitingForDebugger" }),
+      );
+
+      // Without a source map URL no rejection ever arrives on its own, so bound
+      // the wait to fail with a diagnostic instead of hanging.
+      const sourceMapUrl = await Promise.race([
+        scriptParsed,
+        new Promise<never>((_, reject) => {
+          deadlineTimer = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  "timed out waiting for Debugger.scriptParsed of the program",
+                ),
+              ),
+            10_000,
+          );
+        }),
+      ]);
+
+      socket.close();
+      return sourceMapUrl;
+    } finally {
+      clearTimeout(deadlineTimer);
+      await child.stdin.close();
+      await stderrReader.cancel();
+      await stdoutReader.cancel();
+      child.kill();
+      await child.status;
+    }
+  }
+
+  function assertMapsBackToSource(sourceMapUrl: string, how: string) {
+    const prefix = "data:application/json;base64,";
+    assert(
+      sourceMapUrl.startsWith(prefix),
+      `${how}: expected an inline source map URL, got ${
+        sourceMapUrl === "" ? "none" : sourceMapUrl.slice(0, 40)
+      }`,
+    );
+    const map = JSON.parse(atob(sourceMapUrl.slice(prefix.length)));
+    assert(
+      (map.sources as string[]).some((source) =>
+        source.endsWith("source_map_url_program.ts")
+      ),
+      `${how}: source map does not list the program: ${
+        JSON.stringify(map.sources)
+      }`,
+    );
+  }
+
+  assertMapsBackToSource(
+    await sourceMapUrlOf(["run", "-A", "--require", preload, script]),
+    "inspector opened at runtime",
+  );
+  assertMapsBackToSource(
+    await sourceMapUrlOf(["run", "-A", "--inspect-brk=127.0.0.1:0", script]),
+    "inspector started with a flag",
+  );
+});
+
 Deno.test("inspector_node_runtime_api_url", async () => {
   const script = `${testdataPath}/node/url.js`;
 
