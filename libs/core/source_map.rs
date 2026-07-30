@@ -71,17 +71,8 @@ impl SourceMapper {
     std::mem::take(&mut self.ext_source_maps)
   }
 
-  /// Add a source map extracted from V8 for a module.
-  pub(crate) fn add_source_map(
-    &mut self,
-    module_name: ModuleName,
-    source_map: SourceMap,
-  ) {
-    self
-      .maps
-      .insert(module_name.to_string(), Some(Arc::new(source_map)));
-  }
-
+  /// Add the source map URL of a module. Both `data:` URLs and external ones
+  /// are resolved lazily, when a location actually has to be mapped.
   pub(crate) fn add_source_map_url(
     &mut self,
     module_name: ModuleName,
@@ -114,10 +105,17 @@ impl SourceMapper {
               .ok()
               .map(Arc::new)
           })
-          // Try external source maps via ModuleLoader
+          // Try source maps referenced by the script's source map URL
           .or_else(|| {
-            // Check if we have an external source map URL for this file
             let source_map_url = self.source_map_urls.get(file_name)?;
+            // An inline map that was moved off the code and onto the script
+            // origin - decode it here, on first use.
+            if source_map_url.starts_with("data:") {
+              return match sourcemap::decode_data_url(source_map_url) {
+                Ok(sourcemap::DecodedMap::Regular(sm)) => Some(Arc::new(sm)),
+                _ => None,
+              };
+            }
             // Request the external source map from the loader
             let source_map_data =
               self.loader.load_external_source_map(source_map_url)?;

@@ -459,6 +459,8 @@ pub struct ModuleSource {
   module_url_specified: ModuleName,
   /// If the module was found somewhere other than the specified address, this will be [`Some`].
   module_url_found: Option<ModuleName>,
+  /// Source map URL to pass to V8 out of band, see [`ModuleSource::with_source_map_url`].
+  source_map_url: Option<String>,
 }
 
 impl ModuleSource {
@@ -476,7 +478,26 @@ impl ModuleSource {
       code_cache,
       module_url_specified,
       module_url_found: None,
+      source_map_url: None,
     }
+  }
+
+  /// Attach the source map URL of a source whose `//# sourceMappingURL=`
+  /// comment was removed before loading.
+  ///
+  /// V8 takes the URL from the script's origin when the comment is absent, and
+  /// reports it the same way in either case - including to the inspector, as
+  /// `Debugger.scriptParsed.sourceMapURL`. Passing it here therefore keeps the
+  /// map available to debuggers without the compiled source (and, for
+  /// embedders that key a code cache on it, the source hash) having to grow by
+  /// the size of an inline map.
+  ///
+  /// The URL is only forwarded to V8; it is neither fetched nor decoded here.
+  /// Loaders that also want stack traces mapped should keep serving the map
+  /// from [`ModuleLoader::get_source_map`].
+  pub fn with_source_map_url(mut self, source_map_url: String) -> Self {
+    self.source_map_url = Some(source_map_url);
+    self
   }
 
   /// Create a [`ModuleSource`] with a potential redirect. If the `specifier_found` parameter is the same as the
@@ -500,6 +521,7 @@ impl ModuleSource {
       code_cache,
       module_url_specified,
       module_url_found,
+      source_map_url: None,
     }
   }
 
@@ -511,6 +533,7 @@ impl ModuleSource {
       code_cache: None,
       module_url_specified: file.as_ref().to_owned().into(),
       module_url_found: None,
+      source_map_url: None,
     }
   }
 
@@ -535,6 +558,7 @@ impl ModuleSource {
       code_cache,
       module_url_specified: specified.into(),
       module_url_found: found,
+      source_map_url: None,
     }
   }
 

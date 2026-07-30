@@ -1267,6 +1267,7 @@ fn test_custom_module_type_default() {
           code_cache: None,
           module_url_specified: specifier_a,
           module_type: ModuleType::Other("bytes".into()),
+          source_map_url: None,
         },
       )
       .unwrap_err()
@@ -1332,6 +1333,7 @@ fn test_custom_module_type_callback_synthetic() {
           code_cache: None,
           module_url_specified: specifier_a,
           module_type: ModuleType::Other("foo".into()),
+          source_map_url: None,
         },
       )
       .unwrap_err()
@@ -1358,6 +1360,7 @@ fn test_custom_module_type_callback_synthetic() {
           code_cache: None,
           module_url_specified: specifier_a,
           module_type: ModuleType::Other("bar".into()),
+          source_map_url: None,
         },
       )
       .unwrap()
@@ -1429,6 +1432,7 @@ export const foo = bytes;
           code_cache: None,
           module_url_specified: specifier_a,
           module_type: ModuleType::Other("foobar".into()),
+          source_map_url: None,
         },
       )
       .unwrap()
@@ -2211,6 +2215,7 @@ async fn no_duplicate_loads() {
         code_cache: None,
         module_url_specified: module_specifier.clone().into(),
         module_url_found: found_specifier.map(|s| s.into()),
+        source_map_url: None,
       };
       ModuleLoadResponse::Sync(Ok(module_source))
     }

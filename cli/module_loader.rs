@@ -114,8 +114,8 @@ use crate::type_checker::CheckOptions;
 use crate::type_checker::TypeChecker;
 use crate::util::file_watcher::WatcherCommunicator;
 use crate::util::progress_bar::ProgressBar;
-use crate::util::text_encoding::code_without_source_map;
 use crate::util::text_encoding::source_map_from_code;
+use crate::util::text_encoding::split_source_map_url;
 
 pub type CliEmitter =
   deno_resolver::emit::Emitter<DenoInNpmPackageChecker, CliSys>;
@@ -352,7 +352,6 @@ struct SharedCliModuleLoaderState {
   lib_window: TsTypeLib,
   lib_worker: TsTypeLib,
   initial_cwd: PathBuf,
-  is_inspecting: bool,
   is_repl: bool,
   cjs_tracker: Arc<CliCjsTracker>,
   code_cache: Option<Arc<CodeCache>>,
@@ -444,7 +443,6 @@ impl CliModuleLoaderFactory {
         lib_window: options.ts_type_lib_window(),
         lib_worker: options.ts_type_lib_worker(),
         initial_cwd: options.initial_cwd().to_path_buf(),
-        is_inspecting: options.is_inspecting(),
         is_repl: matches!(
           options.sub_command(),
           DenoSubcommand::Repl(_) | DenoSubcommand::Jupyter(_)
@@ -796,15 +794,17 @@ impl<TGraphContainer: ModuleGraphContainer>
     specifier: &ModuleSpecifier,
     code_source: ModuleCodeStringSource,
   ) -> Result<ModuleSource, ModuleLoaderError> {
-    let code = if self.shared.is_inspecting
-      || code_source.module_type == ModuleType::Wasm
+    // V8 is slower when source maps are present in the code, so strip the
+    // inline map and hand its URL to V8 out of band instead (see
+    // `ModuleSource::with_source_map_url`). The map is then reported to
+    // debuggers even when the inspector is activated at runtime rather than
+    // with an `--inspect*` flag, and the code - hence the code cache key
+    // computed below - is the same whether or not this process is inspected.
+    let (code, source_map_url) = if code_source.module_type == ModuleType::Wasm
     {
-      // we need the code with the source map in order for
-      // it to work with --inspect or --inspect-brk
-      code_source.code
+      (code_source.code, None)
     } else {
-      // v8 is slower when source maps are present, so we strip them
-      code_without_source_map(code_source.code)
+      split_source_map_url(code_source.code)
     };
 
     // Apply load-time security mitigations for known React Server Components
@@ -841,13 +841,17 @@ impl<TGraphContainer: ModuleGraphContainer>
       None
     };
 
-    Ok(ModuleSource::new_with_redirect(
+    let module_source = ModuleSource::new_with_redirect(
       code_source.module_type,
       code,
       specifier,
       &code_source.found_url,
       code_cache,
-    ))
+    );
+    Ok(match source_map_url {
+      Some(source_map_url) => module_source.with_source_map_url(source_map_url),
+      None => module_source,
+    })
   }
 
   fn try_load_code_source_sync(

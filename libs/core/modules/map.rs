@@ -22,7 +22,6 @@ use futures::stream::FuturesUnordered;
 use futures::stream::StreamFuture;
 use futures::task::AtomicWaker;
 use indexmap::IndexMap;
-use sourcemap::DecodedMap;
 use tokio::sync::oneshot;
 use v8::Function;
 use v8::PromiseState;
@@ -548,6 +547,7 @@ impl ModuleMap {
       module_url_found,
       module_url_specified,
       code_cache,
+      source_map_url,
     } = module_source;
 
     // Register the module in the module map unless it's already there. If the
@@ -610,6 +610,7 @@ impl ModuleMap {
             code,
             dynamic,
             code_cache_info,
+            source_map_url,
           )?
           .into_ready()
       }
@@ -715,6 +716,9 @@ impl ModuleMap {
                 computed_src,
                 dynamic,
                 code_cache_info,
+                // the shim source is computed here, so the loaded source's map
+                // does not describe it
+                None,
               )?
               .into_ready()
           }
@@ -943,6 +947,7 @@ impl ModuleMap {
           source,
           is_dynamic_import,
           code_cache_info,
+          None,
         )?
         .into_ready(),
     )
@@ -959,6 +964,7 @@ impl ModuleMap {
     source: ModuleCodeString,
     is_dynamic_import: bool,
     mut code_cache_info: Option<CodeCacheInfo>,
+    source_map_url: Option<String>,
   ) -> Result<NewModuleResult, ModuleError> {
     if main {
       let data = self.data.borrow();
@@ -983,7 +989,22 @@ impl ModuleMap {
       .loader
       .borrow()
       .get_host_defined_options(scope, name.as_str());
-    let origin = script_origin(scope, name_str, true, host_defined_options);
+    // A source map URL from the loader is handed to V8 and nothing else: the
+    // loader knows where the map is, so keeping a second copy of it here would
+    // only cost memory (~3 MB on a 1 MB TypeScript project). Sources that carry
+    // a `//# sourceMappingURL=` comment instead are still picked up after
+    // compiling, below.
+    let loader_provided_source_map_url = source_map_url.is_some();
+    let source_map_url_v8 = source_map_url
+      .as_deref()
+      .and_then(|url| v8::String::new(scope, url));
+    let origin = script_origin_with_source_map_url(
+      scope,
+      name_str,
+      true,
+      host_defined_options,
+      source_map_url_v8,
+    );
 
     v8::tc_scope!(let tc_scope, scope);
 
@@ -1048,10 +1069,14 @@ impl ModuleMap {
       self.code_cache_ready_futs.push(fut);
     }
 
-    // Extract native source map URL from V8
+    // Extract native source map URL from V8, unless the loader already told us
+    // what it is (then it is registered above, before compiling).
     let unbound_module_script = module.get_unbound_module_script(tc_scope);
-    let source_mapping_url_value =
-      unbound_module_script.get_source_mapping_url(tc_scope);
+    let source_mapping_url_value = if loader_provided_source_map_url {
+      v8::undefined(tc_scope).into()
+    } else {
+      unbound_module_script.get_source_mapping_url(tc_scope)
+    };
     if !source_mapping_url_value.is_undefined()
       && !source_mapping_url_value.is_null()
     {
@@ -1067,14 +1092,13 @@ impl ModuleMap {
         .unwrap_or_else(|| ModuleName::from(name.as_str().to_string()));
 
       if source_mapping_url.starts_with(DATA_PREFIX) {
-        if let Ok(DecodedMap::Regular(sm)) =
-          sourcemap::decode_data_url(&source_mapping_url)
-        {
-          self
-            .source_mapper
-            .borrow_mut()
-            .add_source_map(module_name, sm);
-        }
+        // Store the URL and decode it on first use instead of paying for a
+        // base64 decode and a source map parse of every module at load time.
+        // Nothing needs the map until a stack trace has to be mapped.
+        self
+          .source_mapper
+          .borrow_mut()
+          .add_source_map_url(module_name, source_mapping_url.into_owned());
       } else {
         // Resolve external source map URL relative to the module URL
         let resolved_url =
@@ -3632,6 +3656,25 @@ pub fn script_origin<'s, 'i>(
   is_module: bool,
   host_defined_options: Option<v8::Local<'s, v8::Data>>,
 ) -> v8::ScriptOrigin<'s> {
+  script_origin_with_source_map_url(
+    s,
+    resource_name,
+    is_module,
+    host_defined_options,
+    None,
+  )
+}
+
+/// Same as [`script_origin`], but with a source map URL for sources that do not
+/// carry a `//# sourceMappingURL=` comment. V8 stores it on the script and
+/// reports it wherever it would report the comment, the inspector included.
+pub fn script_origin_with_source_map_url<'s, 'i>(
+  s: &mut v8::PinScope<'s, 'i>,
+  resource_name: v8::Local<'s, v8::String>,
+  is_module: bool,
+  host_defined_options: Option<v8::Local<'s, v8::Data>>,
+  source_map_url: Option<v8::Local<'s, v8::String>>,
+) -> v8::ScriptOrigin<'s> {
   v8::ScriptOrigin::new(
     s,
     resource_name.into(),
@@ -3639,7 +3682,7 @@ pub fn script_origin<'s, 'i>(
     0,
     false,
     0,
-    None,
+    source_map_url.map(|url| url.into()),
     false,
     false,
     is_module,
