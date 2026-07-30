@@ -1134,13 +1134,17 @@ impl JsRuntime {
       }
 
       let inspector = if options.inspector {
-        Some(JsRuntimeInspector::new(
+        let inspector = JsRuntimeInspector::new(
           isolate_ptr,
           scope,
           context,
           options.is_main,
           options.worker_id,
-        ))
+        );
+        // The loader knows where the source maps are; the inspector asks it when
+        // a debugger needs one (see `JsRuntimeInspector::set_module_loader`).
+        inspector.set_module_loader(loader.clone());
+        Some(inspector)
       } else {
         None
       };
@@ -2205,6 +2209,8 @@ impl JsRuntime {
   }
 
   pub fn maybe_init_inspector(&mut self) {
+    let module_loader =
+      self.inner.main_realm.0.module_map().loader.borrow().clone();
     let inspector = &mut self.inner.state.inspector.borrow_mut();
     if inspector.is_some() {
       return;
@@ -2220,13 +2226,17 @@ impl JsRuntime {
     let context = v8::Local::new(scope, context);
 
     self.inner.state.has_inspector.set(true);
-    **inspector = Some(JsRuntimeInspector::new(
+    let new_inspector = JsRuntimeInspector::new(
       isolate_ptr,
       scope,
       context,
       self.is_main_runtime,
       None,
-    ));
+    );
+    // An inspector opened this late still needs the loader to answer source map
+    // lookups for the modules that are already loaded.
+    new_inspector.set_module_loader(module_loader);
+    **inspector = Some(new_inspector);
   }
 
   /// Waits for the given value to resolve while polling the event loop.

@@ -19,6 +19,7 @@ use std::thread;
 
 use parking_lot::Mutex;
 
+use crate::ModuleLoader;
 use crate::futures::channel::mpsc;
 use crate::futures::channel::mpsc::UnboundedReceiver;
 use crate::futures::channel::mpsc::UnboundedSender;
@@ -447,6 +448,31 @@ impl Drop for JsRuntimeInspector {
 }
 
 #[derive(Clone)]
+/// Answers "what is the source map URL of this script?" for the inspector.
+///
+/// Deno strips the `//# sourceMappingURL=` comment before code reaches V8, so
+/// V8 reports no source map URL of its own. The loader still knows where the map
+/// is, and it is asked here - only while a debugger is attached, and only for
+/// scripts that debugger is told about.
+#[derive(Default)]
+pub(crate) struct SourceMapUrlLookup {
+  loader: RefCell<Option<Rc<dyn ModuleLoader>>>,
+}
+
+impl SourceMapUrlLookup {
+  pub(crate) fn set_loader(&self, loader: Rc<dyn ModuleLoader>) {
+    *self.loader.borrow_mut() = Some(loader);
+  }
+
+  fn get(&self, file_name: &str) -> Option<String> {
+    // A borrow conflict here would mean a module is being loaded on this very
+    // stack; skip the lookup rather than panic, the debugger simply gets the
+    // notification unchanged.
+    let loader = self.loader.try_borrow().ok()?;
+    loader.as_ref()?.get_source_map_url(file_name)
+  }
+}
+
 struct JsRuntimeInspectorState {
   isolate_ptr: v8::UnsafeRawIsolatePtr,
   context: v8::Global<v8::Context>,
@@ -466,6 +492,9 @@ struct JsRuntimeInspectorState {
   /// when handling `Network.getResponseBody`/`getRequestPostData`/
   /// `streamResourceContent`.
   network_data: Rc<RefCell<NetworkDataBuffer>>,
+  /// Set once the module map exists, so sessions can ask the loader for the
+  /// source map URL of a script whose code no longer carries the comment.
+  source_map_urls: Rc<SourceMapUrlLookup>,
 }
 
 struct JsRuntimeInspectorClient(Rc<JsRuntimeInspectorState>);
@@ -670,6 +699,7 @@ impl JsRuntimeInspectorState {
                 self.discover_targets_enabled.clone(),
                 self.flags.clone(),
                 self.network_data.clone(),
+                self.source_map_urls.clone(),
               );
 
               let prev = sessions.handshake.replace(session);
@@ -903,6 +933,7 @@ impl JsRuntimeInspector {
       auto_attach_wait_for_debugger_on_start: Rc::new(Cell::new(false)),
       discover_targets_enabled: Rc::new(Cell::new(false)),
       network_data: Rc::new(RefCell::new(NetworkDataBuffer::default())),
+      source_map_urls: Default::default(),
     });
     let client = Box::new(JsRuntimeInspectorClient(state.clone()));
     let v8_inspector_client = v8::inspector::V8InspectorClient::new(client);
@@ -956,6 +987,13 @@ impl JsRuntimeInspector {
       new_session_tx,
       deregister_tx: RefCell::new(None),
     })
+  }
+
+  /// Give the inspector access to the module loader, so that a session can ask
+  /// it for the source map URL of a script whose code no longer carries the
+  /// `//# sourceMappingURL=` comment. See [`SourceMapUrlLookup`].
+  pub fn set_module_loader(&self, loader: Rc<dyn ModuleLoader>) {
+    self.state.source_map_urls.set_loader(loader);
   }
 
   pub fn is_dispatching_message(&self) -> bool {
@@ -1413,6 +1451,7 @@ impl JsRuntimeInspector {
         inspector.state.discover_targets_enabled.clone(),
         inspector.state.flags.clone(),
         inspector.state.network_data.clone(),
+        inspector.state.source_map_urls.clone(),
       );
 
       let session_id = {
@@ -1859,6 +1898,8 @@ struct InspectorSessionState {
   flags: Rc<RefCell<InspectorFlags>>,
   // Shared body buffer used by the Network.* command handlers.
   network_data: Rc<RefCell<NetworkDataBuffer>>,
+  // Looks up the source map URL of a script, see `SourceMapUrlLookup`.
+  source_map_urls: Rc<SourceMapUrlLookup>,
 }
 
 /// An inspector session that proxies messages to concrete "transport layer",
@@ -1887,6 +1928,7 @@ impl InspectorSession {
     discover_targets_enabled: Rc<Cell<bool>>,
     flags: Rc<RefCell<InspectorFlags>>,
     network_data: Rc<RefCell<NetworkDataBuffer>>,
+    source_map_urls: Rc<SourceMapUrlLookup>,
   ) -> Rc<Self> {
     let state = InspectorSessionState {
       is_dispatching_message,
@@ -1900,6 +1942,7 @@ impl InspectorSession {
       auto_attach_enabled,
       auto_attach_wait_for_debugger_on_start,
       discover_targets_enabled,
+      source_map_urls,
       network_enabled: Cell::new(false),
       dom_storage_enabled: Cell::new(false),
       noderuntime_enabled: Cell::new(false),
@@ -1979,10 +2022,42 @@ impl InspectorSessionState {
     msg: v8::UniquePtr<v8::inspector::StringBuffer>,
   ) {
     let msg = msg.unwrap().string().to_string();
+    let msg = self.with_source_map_url(msg);
     (self.send)(InspectorMsg {
       kind: msg_kind,
       content: msg,
     });
+  }
+
+  /// Adds the source map URL to a `Debugger.scriptParsed` notification that
+  /// carries none, because the comment was stripped from the code before it was
+  /// compiled. Every other message passes through untouched.
+  fn with_source_map_url(&self, msg: String) -> String {
+    // Cheap gate: one notification is of interest, and only when V8 had no
+    // source map URL of its own to report.
+    if !msg.contains("\"method\":\"Debugger.scriptParsed\"")
+      || !msg.contains("\"sourceMapURL\":\"\"")
+    {
+      return msg;
+    }
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&msg) else {
+      return msg;
+    };
+    let Some(params) = parsed.get_mut("params").and_then(|p| p.as_object_mut())
+    else {
+      return msg;
+    };
+    let Some(url) = params.get("url").and_then(|u| u.as_str()) else {
+      return msg;
+    };
+    let Some(source_map_url) = self.source_map_urls.get(url) else {
+      return msg;
+    };
+    params.insert(
+      "sourceMapURL".to_string(),
+      serde_json::Value::String(source_map_url),
+    );
+    parsed.to_string()
   }
 }
 

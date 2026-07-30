@@ -217,6 +217,19 @@ pub trait ModuleLoader {
     None
   }
 
+  /// Source map URL to report to a debugger for `file_name`, for code that does
+  /// not carry a `//# sourceMappingURL=` comment itself.
+  ///
+  /// Loaders that strip the comment before handing code to V8 - stripping keeps
+  /// the compiled source, and any code cache keyed on it, free of the map - can
+  /// return the URL here instead. It is only asked for while a debugger is
+  /// attached, and it is added to the `Debugger.scriptParsed` notification the
+  /// debugger receives, which is where it would have appeared had the comment
+  /// been left in the code.
+  fn get_source_map_url(&self, _file_name: &str) -> Option<String> {
+    None
+  }
+
   /// Checks if a source file referenced in a source map exists. Used by the
   /// source map logic to verify that source files actually exist before
   /// rewriting stack trace file names.

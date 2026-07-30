@@ -14,6 +14,8 @@ use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use deno_ast::MediaType;
 use deno_ast::ModuleKind;
 use deno_cache_dir::file_fetcher::FetchLocalOptions;
@@ -352,7 +354,6 @@ struct SharedCliModuleLoaderState {
   lib_window: TsTypeLib,
   lib_worker: TsTypeLib,
   initial_cwd: PathBuf,
-  is_inspecting: bool,
   is_repl: bool,
   cjs_tracker: Arc<CliCjsTracker>,
   code_cache: Option<Arc<CodeCache>>,
@@ -444,7 +445,6 @@ impl CliModuleLoaderFactory {
         lib_window: options.ts_type_lib_window(),
         lib_worker: options.ts_type_lib_worker(),
         initial_cwd: options.initial_cwd().to_path_buf(),
-        is_inspecting: options.is_inspecting(),
         is_repl: matches!(
           options.sub_command(),
           DenoSubcommand::Repl(_) | DenoSubcommand::Jupyter(_)
@@ -796,14 +796,13 @@ impl<TGraphContainer: ModuleGraphContainer>
     specifier: &ModuleSpecifier,
     code_source: ModuleCodeStringSource,
   ) -> Result<ModuleSource, ModuleLoaderError> {
-    let code = if self.shared.is_inspecting
-      || code_source.module_type == ModuleType::Wasm
-    {
-      // we need the code with the source map in order for
-      // it to work with --inspect or --inspect-brk
+    // v8 is slower when source maps are present, so we strip them; a debugger
+    // that attaches later is served the map by the inspector instead, so the
+    // compiled code - and the code cache key below - is the same whether or not
+    // this process is being inspected.
+    let code = if code_source.module_type == ModuleType::Wasm {
       code_source.code
     } else {
-      // v8 is slower when source maps are present, so we strip them
       code_without_source_map(code_source.code)
     };
 
@@ -1853,6 +1852,17 @@ impl<TGraphContainer: ModuleGraphContainer> ModuleLoader
       .load_prepared_module_for_source_map_sync(&graph, &specifier)
       .ok()??;
     source_map_from_code(source.source.as_bytes()).map(Cow::Owned)
+  }
+
+  fn get_source_map_url(&self, file_name: &str) -> Option<String> {
+    // The comment was stripped from the code before it was compiled, so V8 has
+    // no source map URL to report. Rebuild the one the emit put there, for the
+    // debugger that is asking.
+    let map = self.get_source_map(file_name)?;
+    Some(format!(
+      "data:application/json;base64,{}",
+      BASE64_STANDARD.encode(map)
+    ))
   }
 
   fn load_external_source_map(
